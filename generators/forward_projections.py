@@ -1,0 +1,803 @@
+"""
+forward_projections.py
+─────────────────────────────────────────────────────────────────
+    python forward_projections.py
+
+Projects the live month from Odoo: the bag target (lib/product_targets), month-to-date sales
+(monthly_sales_db.json), this week's sales (weekly_sales_db.json) and corporate invoices.
+Spec: docs/current-performance.md › Forward Projections.
+"""
+
+import re, webbrowser, os, pathlib, calendar, subprocess, sys, json
+from datetime import date, timedelta
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # project root → lib/
+from lib import paths
+from lib import report_month   # which month these figures belong to
+
+# ── CORPORATE BAGS (dynamic) ──────────────────────────────────
+# No longer a manual entry. Pulled live from Odoo customer invoices
+# (account_move) for the projected month — see _corporate_bags() below and
+# sql/corporate_bags.sql. Used ONLY by the Forecasted Projection and added on
+# top of POS in the Sales card; Total/Weekly Sales stay POS-only, so
+# corporate is never double-counted.
+# bare_minimum is computed below = monthly target ÷ perfect weeks in month.
+
+corporate_error = False   # a corporate read failed → PROJ.corporateError, the page says "corporate unavailable"
+
+
+def _corporate_failed(what, e):
+    global corporate_error
+    corporate_error = True
+    print(f"  WARNING: corporate {what} unavailable ({type(e).__name__}: {e}) — showing tills only")
+
+
+def _corporate_bags(year, month):
+    """(corporate bags, corporate KES received) in the given month, live from
+    Odoo invoices. Returns (0, 0) when Postgres isn't reachable (projection falls
+    back to POS-only rather than a stale hardcoded figure)."""
+    try:
+        from lib import db, queries
+        ok, _ = db.check_connection()
+        if not ok:
+            return 0, 0
+        m_start = date(year, month, 1)
+        m_end   = date(year, month, calendar.monthrange(year, month)[1])
+        df = db.run_query(queries.CORPORATE_BAGS,
+                          {"start_date": m_start.isoformat(),
+                           "end_date":   m_end.isoformat()})
+        if df is not None and not df.empty:
+            return int(df.iloc[0]["bags"] or 0), round(float(df.iloc[0]["kes"] or 0))
+    except Exception as e:                                   # noqa: BLE001
+        _corporate_failed("bags", e)
+    return 0, 0
+
+
+def _corporate_lines(year, month):
+    """The corporate app bags behind _corporate_bags(), one row per product with its clients
+    (sql/corporate_bag_lines.sql). [] when Postgres isn't reachable."""
+    try:
+        from lib import db, queries
+        df = db.run_query(queries.CORPORATE_BAG_LINES,
+                          {"start_date": date(year, month, 1).isoformat(),
+                           "end_date":   date(year, month, calendar.monthrange(year, month)[1]).isoformat()})
+        if df is not None and not df.empty:
+            return [{"product": r["product"], "bags": float(r["bags"] or 0), "kes": float(r["kes"] or 0),
+                     "clients": r["clients"] or ""} for _, r in df.iterrows()]
+    except Exception as e:                                   # noqa: BLE001
+        _corporate_failed("bag lines", e)
+    return []
+
+
+def _bag_revenue(year, month):
+    return _bag_revenue_range(date(year, month, 1), date(year, month, calendar.monthrange(year, month)[1]))
+
+
+def _bag_revenue_range(start, end):
+    """POS bag revenue for the month, split by how the bags were sold (sql/bag_revenue.sql —
+    combo money taken from the '+' wrapper line). Same month window as monthly_sales.py, so it
+    sits on the same bags as Total Sales. None when Postgres isn't reachable."""
+    try:
+        from lib import db, queries
+        ok, _ = db.check_connection()
+        if not ok:
+            return None
+        df = db.run_query(queries.BAG_REVENUE,
+                          {"start_date": start.isoformat(),
+                           "end_date":   end.isoformat(),
+                           "excluded":   queries.excluded_products()})
+        if df is not None and not df.empty:
+            return {k: round(float(v or 0)) for k, v in df.iloc[0].items()}
+    except Exception as e:                                   # noqa: BLE001
+        print(f"  WARNING: bag revenue {start}–{end} unavailable ({type(e).__name__}: {e})")
+    return None
+
+
+def _revenue_target(year, month):
+    """The month's revenue target (KES): Odoo sales_pos_target amount (pos + corporate). 0 = none / no DB."""
+    try:
+        from lib import product_targets
+        return round(product_targets._total_row(date(year, month, 1))[1])
+    except Exception as e:                                   # noqa: BLE001
+        print(f"  WARNING: revenue target unavailable ({type(e).__name__}: {e})")
+        return 0
+
+
+# ── PERFECT (COMPLETE) WEEKS IN THE MONTH ─────────────────────
+# A "perfect week" = a week with >=5 of its days falling inside the month
+# (the project's count_complete_weeks_in_month definition). Sales run
+# Sun–Sat, so weeks are counted from Sunday.
+
+def count_complete_weeks_in_month(ref=None):
+    today = ref or report_month.live_anchor()   # today's month, or the DENRI_REPORT_MONTH pin
+    year, month = today.year, today.month
+    month_start = date(year, month, 1)
+    if month == 12:
+        month_end = date(year + 1, 1, 1) - timedelta(days=1)
+    else:
+        month_end = date(year, month + 1, 1) - timedelta(days=1)
+    # align to the Sunday that starts the week containing the 1st
+    week_start = month_start - timedelta(days=(month_start.weekday() + 1) % 7)
+    complete = 0
+    while week_start <= month_end:
+        days_in = sum(
+            1 for i in range(7)
+            if (week_start + timedelta(days=i)).year  == year
+            and (week_start + timedelta(days=i)).month == month
+        )
+        if days_in >= 5:
+            complete += 1
+        week_start += timedelta(days=7)
+    return max(complete, 1)
+
+
+# ── TARGET (Odoo) ─────────────────────────────────────────────
+
+def fetch_target():
+    """(bag target, sheet sales, targets found) — column C = the month's bag targets from Odoo
+    (lib/product_targets — docs/product-targets.md). No Odoo target for the month → target 0, and the
+    page says so instead of using the sheet's old hand-set column C."""
+    from lib import product_targets
+    targets = product_targets.load_targets()
+    mt_rows = product_targets.monthly_target_rows(product_targets.monthly_target_sheet_rows(), targets=targets)
+
+    def safe_sum(col):
+        total = 0
+        for r in mt_rows[1:]:                # [1:] skips the header row
+            try:
+                total += int(float(str(r[col] if len(r) > col else "").replace(",", "")))
+            except (ValueError, TypeError):
+                pass
+        return total
+    return (safe_sum(2) if targets else 0), safe_sum(3), bool(targets)
+
+
+print("Fetching the target (Odoo)...")
+total_target, total_sales, _has_target = fetch_target()
+weekly_sales_total = 0
+# e.g. "No December 2026 bag target from Odoo yet" — shown on the cards instead of 0% (docs/product-targets.md)
+target_note = "" if _has_target else (f"No {report_month.live_anchor():%B %Y} bag target from Odoo yet "
+                                      "(Sales targets not entered, or Odoo unreachable).")
+
+
+# ── Prefer LIVE Odoo figures over the sheet (same as current_performance.py) ──
+# Target is the Odoo target (lib/product_targets — past sales + stock days). Sales & weekly come from
+# Postgres when available, so the projections match the Current Performance
+# cards instead of the sheet's SALES / WEEKLY_SALES columns.
+def _live_bags(filename, key_field, key_value, bags_field):
+    path = paths.data(filename)
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get(key_field, "") == key_value:
+            return int(round(float(d.get(bags_field))))
+    except (ValueError, OSError, KeyError, TypeError):
+        pass
+    return None
+
+_today  = date.today()
+_sunday = _today - timedelta(days=(_today.weekday() + 1) % 7)
+# Match the monthly file against the LIVE month (today's month, unless pinned),
+# so the live dashboard projects the month we are actually in. The archived
+# report stays correct because month_end.py PINS the month it archives.
+_live_month = _live_bags("monthly_sales_db.json", "monthKey",  report_month.live_month_key(), "monthlyBags")
+_live_week  = _live_bags("weekly_sales_db.json",  "weekStart", _sunday.isoformat(),      "weeklyBags")
+sales_is_live = _live_month is not None
+if sales_is_live:
+    total_sales = _live_month
+if _live_week is not None:
+    weekly_sales_total = _live_week
+else:
+    print("  WARNING: weekly_sales_db.json missing or not this week — run generators/weekly_sales.py; Weekly Sales = 0")
+
+
+# ── DATE (auto-calculated) ────────────────────────────────────
+# Sales are entered in the sheet the same evening, so by today the data
+# covers every complete day through YESTERDAY. Complete days = yesterday's
+# day-of-month.
+
+# Projection reference for the LIVE month. Pinned (archive) → the month's last
+# day (a complete month, velocity ×1). Live → complete days so far (data through
+# yesterday), floored to day 1 so the 1st of a new month reads day 1, not the
+# previous month's day 31.
+if report_month.is_pinned():
+    yesterday = report_month.live_anchor()
+else:
+    _la = report_month.live_anchor()
+    yesterday = max(_la - timedelta(days=1), _la.replace(day=1))
+current_day     = max(yesterday.day, 1)
+days_in_month   = calendar.monthrange(yesterday.year, yesterday.month)[1]
+proj_ref        = yesterday
+
+velocity_factor = days_in_month / current_day
+proj_month      = proj_ref.strftime("%B")
+
+# Corporate bags for the projected month (dynamic — from Odoo invoices).
+corporate_bags, corporate_kes = _corporate_bags(proj_ref.year, proj_ref.month)
+revenue_target = _revenue_target(proj_ref.year, proj_ref.month)
+# POS bag revenue month-to-date — live month only (the sheet has no money column).
+bag_rev     = _bag_revenue(proj_ref.year, proj_ref.month) if sales_is_live else None
+total_value = (bag_rev["single_kes"] + bag_rev["combo_kes"] + bag_rev["gift_kes"]
+               + bag_rev["discount_kes"]) if bag_rev else None
+
+# Perfect (complete) weeks in the month — used for the bare minimum
+perfect_weeks = count_complete_weeks_in_month()
+
+
+# ── PACE (docs/current-performance.md › Forward Projections — the pace, 6 Nov 2026) ──
+# Month end = sales so far (complete days) + the days left, each at its WEEKDAY's average over the
+# 8 weeks before the month, scaled by how this month is running against those same weekdays. The
+# scale is eased in (d ÷ (d + 7), d = complete days) so two slow or busy days can't swing the month.
+# Backtest Jun–Oct 2026, average miss on the month total: days 1–6 5.2% (old rule 6.6%), days 7–13
+# 6.1% (6.9%), after that about the same (~4% / ~2%), and no jump on the 8th.
+PACE_WEEKS = 8      # weekday baseline: the 8 full weeks before the 1st
+PACE_EASE  = 7      # how fast this month's own run takes over: weight = d ÷ (d + 7)
+
+
+def _range_totals(s, e):
+    """{bags, kes, corpBags, corpKes} for s..e — POS bags (bags_sold_total), POS bag revenue (bag_revenue),
+    Corporate-app bags / KES paid (corporate_bags). None if Postgres is down."""
+    try:
+        from lib import db, queries
+        p = {"start_date": s.isoformat(), "end_date": e.isoformat()}
+        b = db.run_query(queries.BAGS_SOLD_TOTAL, dict(p, excluded=queries.excluded_products()))
+        r = _bag_revenue_range(s, e)
+        c = db.run_query(queries.CORPORATE_BAGS, p)
+        if b is None or r is None:
+            return None
+        cb = c.iloc[0] if c is not None and not c.empty else {}
+        return {"bags": float(b.iloc[0]["bags"] or 0),
+                "kes": r["single_kes"] + r["combo_kes"] + r["gift_kes"] + r["discount_kes"],
+                "corpBags": float(cb.get("bags") or 0), "corpKes": float(cb.get("kes") or 0)}
+    except Exception as _e:                                  # noqa: BLE001
+        print(f"  WARNING: pace totals {s}–{e} skipped: {_e}")
+        return None
+
+
+def _weekday_base(s, e):
+    """Average POS bags per weekday (0 = Mon) over s..e (bags_sold_daily.sql). None if Postgres is down."""
+    try:
+        from lib import db, queries
+        df = db.run_query(queries.BAGS_SOLD_DAILY, {"start_date": s.isoformat(), "end_date": e.isoformat(),
+                                                    "excluded": queries.excluded_products()})
+        if df is None:
+            return None
+        by_day = {r["day"]: float(r["bags"] or 0) for _, r in df.iterrows()}
+        sums, counts = [0.0] * 7, [0] * 7
+        x = s
+        while x <= e:                                        # a day with no sales counts as 0
+            sums[x.weekday()] += by_day.get(x, 0.0)
+            counts[x.weekday()] += 1
+            x += timedelta(days=1)
+        return [sums[i] / counts[i] if counts[i] else 0.0 for i in range(7)]
+    except Exception as _e:                                  # noqa: BLE001
+        print(f"  WARNING: weekday baseline {s}–{e} skipped: {_e}")
+        return None
+
+
+pace = None                       # {"mode", per-day bags / kes / corp, note…}; None → the old sales × velocity
+if sales_is_live and not report_month.is_pinned():
+    _today = report_month.live_anchor()
+    _ms = _today.replace(day=1)
+    _me = _ms.replace(day=calendar.monthrange(_ms.year, _ms.month)[1])
+    _done = (_today - _ms).days                              # complete days so far (0 on the 1st)
+    _sofar = _range_totals(_ms, _today - timedelta(days=1)) if _done else {"bags": 0, "kes": 0, "corpBags": 0, "corpKes": 0}
+    _bs, _be = _ms - timedelta(days=7 * PACE_WEEKS), _ms - timedelta(days=1)
+    _wd = _weekday_base(_bs, _be)
+    _base = _range_totals(_bs, _be)                          # baseline KES per bag + corporate per day
+    if _sofar is not None and _wd and _base and sum(_wd):
+        _days = [_ms + timedelta(days=i) for i in range((_me - _ms).days + 1)]
+        _exp_sofar = sum(_wd[x.weekday()] for x in _days[:_done])        # what the baseline expected so far
+        _exp_rest  = sum(_wd[x.weekday()] for x in _days[_done:])        # …and for the days left (today in)
+        _raw   = (_sofar["bags"] / _exp_sofar) if _exp_sofar else 1.0    # this month vs its weekdays
+        _w     = _done / (_done + PACE_EASE)
+        _ratio = 1 + (_raw - 1) * _w
+        _rest_bags = _exp_rest * _ratio
+        _ppb = (_sofar["kes"] / _sofar["bags"]) if _sofar["bags"] else (_base["kes"] / _base["bags"] if _base["bags"] else 0)
+        _ndays, _left, _bdays = len(_days), len(_days) - _done, (_be - _bs).days + 1
+        # Corporate is lumpy (one invoice can be 250 bags), so it isn't scaled: paid so far + the
+        # baseline's corporate per day for the days left.
+        _proj = {"bags":     _sofar["bags"] + _rest_bags,
+                 "kes":      _sofar["kes"] + _rest_bags * _ppb,
+                 "corpBags": _sofar["corpBags"] + _base["corpBags"] / _bdays * _left,
+                 "corpKes":  _sofar["corpKes"] + _base["corpKes"] / _bdays * _left}
+        pace = {k: v / _ndays for k, v in _proj.items()}     # per-day equivalent: × days in month = month end
+        pace.update(mode="weekday", done=_done, soFar=_sofar, left=_left,
+                    projBags=round(_proj["bags"]), restBags=round(_rest_bags),
+                    expSoFar=round(_exp_sofar), expRest=round(_exp_rest),
+                    rawRatio=round(_raw, 3), ratio=round(_ratio, 3), weight=round(_w, 2),
+                    baseFrom=f"{_bs.day} {_bs:%b}", baseTo=f"{_be.day} {_be:%b}", baseWeeks=PACE_WEEKS,
+                    weekdays=[round(v) for v in _wd])
+if pace:
+    print(f"  Pace (weekday)     : {pace['projBags']:,} bags at month end — {pace['soFar']['bags']:,.0f} so far "
+          f"({pace['done']} days, {pace['rawRatio']:.0%} of the weekday baseline, counted at {pace['ratio']:.0%}) "
+          f"+ {pace['restBags']:,} for the {pace['left']} days left")
+
+
+# ── CALCULATIONS ──────────────────────────────────────────────
+
+# 1. Standard Projection
+#    Step 1: total_sales × (days_in_month ÷ current_day)  → projected end-of-month bags
+#    Step 2: ÷ total_target × 100                         → as % of target
+standard_projection_pct = (((pace["bags"] * days_in_month) if pace else (total_sales * velocity_factor)) / total_target * 100
+                           if total_target else 0)
+
+# 2. Forecasted Projection
+#    Step 1: (total_sales + corporate_bags) × (days_in_month ÷ current_day)
+#    Step 2: ÷ total_target × 100                         → as % of target
+forecasted_projection_pct = (((pace["bags"] + pace["corpBags"]) * days_in_month) if pace
+                             else ((total_sales + corporate_bags) * velocity_factor)) / total_target * 100 if total_target else 0
+
+# 2b. Projected revenue (KES) — same pace as the bags projections, so the two read together.
+#     Standard = POS revenue × velocity; Forecasted = (POS revenue + corporate KES) × velocity.
+#     None when there's no live month figure (the cards then leave the revenue line off).
+if pace:
+    standard_revenue   = pace["kes"] * days_in_month
+    forecasted_revenue = (pace["kes"] + pace["corpKes"]) * days_in_month
+elif total_value is not None:
+    standard_revenue   = total_value * velocity_factor
+    forecasted_revenue = (total_value + corporate_kes) * velocity_factor
+else:
+    standard_revenue = forecasted_revenue = None
+standard_revenue_pct   = (standard_revenue   / revenue_target * 100) if standard_revenue   is not None and revenue_target else None
+forecasted_revenue_pct = (forecasted_revenue / revenue_target * 100) if forecasted_revenue is not None and revenue_target else None
+
+# 2c. Price per bag — why the revenue % and the bags % differ. The targets assume each bag brings
+#     in revenue_target ÷ total_target; this month's bags actually bring in total_value ÷ bags.
+#     revenue % ≈ bags % × (actual ÷ target price). Split by how bags were sold so the reader can
+#     see what lifts or drags the average.
+price_mix = None
+if bag_rev and bag_rev["bags"] and revenue_target and total_target:
+    # this month's mix, scaled to the projected bags (the pace above), so the table lands on the cards' total
+    vel        = (pace["bags"] * days_in_month / bag_rev["bags"]) if pace else velocity_factor
+    target_ppb = revenue_target / total_target          # the bag target has no gift bags in it
+    main_bags  = bag_rev["single_bags"] + bag_rev["combo_bags"]
+    main_kes   = bag_rev["single_kes"] + bag_rev["combo_kes"] + bag_rev["discount_kes"]
+    actual_ppb = main_kes / main_bags if main_bags else 0
+
+    # Gift bags have no Odoo target, so they get their own: the average month of the three complete
+    # months before (product_targets.base_period, the same base as the bag targets), at their own
+    # price then. Judged against that, not the KES ~2,000 a bag that targeted bags carry.
+    from lib import product_targets as _pt
+    _bs, _be = _pt.base_period(date(proj_ref.year, proj_ref.month, 1))
+    _base = _bag_revenue_range(_bs, _be)
+    gift_target_bags = round(_base["gift_bags"] / 3) if _base else 0
+    gift_target_ppb  = (_base["gift_kes"] / _base["gift_bags"]) if _base and _base["gift_bags"] else 0
+
+    def _row(label, bags, kes, tppb, target_bags=None):
+        """One table row, month-end projected. expected = what the targets expect from this group
+        by month end: projected bags × target price, or (gift bags) their own target × own price."""
+        pb, pk = bags * vel, kes * vel
+        expected = ((target_bags if target_bags is not None else pb) * tppb) if tppb else 0
+        ppb = (kes / bags) if bags else None
+        return {"label": label, "bags": bags, "kes": kes, "projBags": round(pb), "projKes": round(pk),
+                "ppb": round(ppb) if ppb is not None else None,
+                "targetPpb": round(tppb) if tppb else None,
+                "targetBags": target_bags,
+                "gapPct": round((ppb / tppb - 1) * 100, 1) if ppb is not None and tppb else None,
+                "share": round(bags / bag_rev["bags"] * 100, 1) if bags else None,
+                "expectedKes": round(expected),
+                "effectKes": round(pk - expected),
+                "effectPts": round((pk - expected) / revenue_target * 100, 2)}
+    rows = [
+        _row("Single bags", bag_rev["single_bags"], bag_rev["single_kes"], target_ppb),
+        _row("Combos",      bag_rev["combo_bags"],  bag_rev["combo_kes"],  target_ppb),
+        _row("Gift bags",   bag_rev["gift_bags"],   bag_rev["gift_kes"],   gift_target_ppb,
+             gift_target_bags if gift_target_bags else None),
+        _row("Discounts",   0,                      bag_rev["discount_kes"], 0),
+    ]
+    total = {"label": "All bags", "bags": bag_rev["bags"], "kes": total_value,
+             "projBags": sum(r["projBags"] for r in rows), "projKes": sum(r["projKes"] for r in rows),
+             "ppb": round(total_value / bag_rev["bags"]), "share": 100.0,
+             "expectedKes": sum(r["expectedKes"] for r in rows),
+             "effectKes": sum(r["effectKes"] for r in rows),
+             "effectPts": round(sum(r["effectKes"] for r in rows) / revenue_target * 100, 2)}
+    price_mix = {
+        "targetPpb": round(target_ppb),
+        "actualPpb": round(actual_ppb),                  # single bags + combos (after discounts) — like for like with the target
+        "gapPct":    round((actual_ppb / target_ppb - 1) * 100, 1),
+        "mainBags":  main_bags,
+        "bagsPct":   round(total_sales / total_target * 100, 2),
+        "revPct":    round(total_value / revenue_target * 100, 2),
+        "velocity":  round(vel, 4),
+        "revenueTarget": revenue_target,
+        "giftBase":  {"from": _bs.strftime("%b"), "to": _be.strftime("%b"), "bags": gift_target_bags,
+                      "ppb": round(gift_target_ppb)},
+        "rows": rows,
+        "total": total,
+    }
+
+    # On offer vs not on offer — the Bags On vs Off Offer page's sorting of the same month's bags
+    # (data/offer_mix.json, written by bags_on_offer.py), judged on the same prices: KES ~2,000 a bag,
+    # gift bags on their own target, samples expect nothing (not in the bag target). Each offer row
+    # carries the bags inside it.
+    try:
+        with open(paths.data("offer_mix.json"), encoding="utf-8") as _f:
+            _om = json.load(_f)
+    except (OSError, ValueError):
+        _om = None
+    if _om and _om.get("month") == proj_ref.strftime("%B %Y"):
+        # Corporate app bags (paid invoices, not POS) — the same bags and KES the Forecasted card adds.
+        _capp = _corporate_lines(proj_ref.year, proj_ref.month)
+        _capp_bags = sum(c["bags"] for c in _capp)
+        # The till's KES 300 discount line has qty 1 but isn't a bag: keep its money, drop its count.
+        _disc_units = sum(u["units"] for u in _om.get("unclassifiedBags", []) if "DISCOUNT" in u["name"].upper())
+        _unc = dict(_om["unclassified"], units=_om["unclassified"]["units"] - _disc_units)
+        _all = (sum(r["units"] for r in _om["rows"] if r["key"] != "CORP")       # CORP = the Corporate app, added once below
+                + _unc["units"] + _capp_bags)                                    # _unc = the non-discount lines
+
+        def _orow(label, units, kes, key=None, on=None, bags=None):
+            if key == "GIFT":
+                tppb, tb = gift_target_ppb, (gift_target_bags or None)
+            elif key == "SAMPLE":
+                tppb, tb = 0, None
+            else:
+                tppb, tb = target_ppb, None
+            r = _row(label, units, kes, tppb, tb)
+            r["bags"] = round(units)
+            r["projBags"] = round(units * vel)
+            r["share"] = round(units / _all * 100, 1) if units and _all else None
+            r["key"], r["on"] = key, on
+            if key == "UNC":            # the till discount: no bags, nothing expected, so its effect = the money off
+                r.update(gapPct=None, targetPpb=None, ppb=None, share=None)
+            if bags is not None and key in ("CAPP", "UNC", "PART"):
+                r["items"] = bags            # already shaped (bag, sub, bags, kes, ppb, gapPct)
+            elif bags is not None:
+                r["items"] = [{"bag": b["bag"], "category": b["category"], "tier": b["tier"],
+                               "bags": round(b["units"], 1), "kes": b["revenue"],
+                               "ppb": round(b["revenue"] / b["units"]) if b["units"] else None,
+                               "gapPct": round((b["revenue"] / b["units"] / tppb - 1) * 100, 1)
+                                         if b["units"] and tppb else None}
+                              for b in bags]
+            return r
+
+        _on = [r for r in _om["rows"] if r["on"]]
+        # bag → (category, tier) from the offer page's tree, so the Mid-month parts' bags group by category too
+        _cat_of = {b["bag"]: (b["category"], b["tier"]) for r in _om["rows"] for b in r["bags"]
+                   if b["category"] and b["category"] != "UNASSIGNED"}
+        groups = []
+        for r in _om["rows"]:
+            # The offer page's Corporate row is the Corporate app too (26 Oct 2026), so only the per-bag
+            # "Corporate app" row below is shown — never both.
+            if r["key"] != "CORP":
+                groups.append(_orow(r["label"], r["units"], r["revenue"], r["key"], r["on"], r["bags"]))
+            if r["key"] == "MID":
+                # What the Mid-month offers are made of: new products, runway bags, timed offers (Kenya),
+                # the month's listed singles (Tanzania / Uganda). Rows sit under Mid-month offers.
+                _part_lbl = {mp["part"]: f'{mp["part"]} ({", ".join(mp.get("countries") or ["Kenya"])})'
+                             for mp in _om.get("midParts", [])}
+                groups[-1]["parts"] = [
+                    _orow(_part_lbl.get(mp["part"], mp["part"]), mp["units"], mp["revenue"], "PART", True,
+                          [{"bag": b["bag"], "category": _cat_of.get(b["bag"], ("", ""))[0],
+                            "tier": _cat_of.get(b["bag"], ("", ""))[1],
+                            "bags": round(b["units"], 1), "kes": b["revenue"],
+                            "ppb": round(b["revenue"] / b["units"]) if b["units"] else None,
+                            "gapPct": round((b["revenue"] / b["units"] / target_ppb - 1) * 100, 1) if b["units"] else None}
+                           for b in mp["bags"]])
+                    for mp in _om.get("midParts", [])]
+                if groups[-1]["parts"]:
+                    groups[-1].pop("items", None)        # its bags are listed under each part instead
+            if r["key"] == "CORP" and _capp:
+                items = [{"bag": c["product"].title() if c["product"] != "Fees and other" else c["product"],
+                          "sub": c["clients"], "bags": round(c["bags"], 1), "kes": round(c["kes"]),
+                          "ppb": round(c["kes"] / c["bags"]) if c["bags"] else None,
+                          "gapPct": round((c["kes"] / c["bags"] / target_ppb - 1) * 100, 1) if c["bags"] else None}
+                         for c in _capp]
+                groups.append(_orow("Corporate app", _capp_bags, sum(c["kes"] for c in _capp),
+                                    "CAPP", None, items))
+        # "Not yet sorted" is only the KES 300 till discount line (money off the bill, not bags). The few
+        # other unsorted lines are items the offer lists don't know (PPM, Passport Holder…) sold at full
+        # price, so they're added to Not on offer, each listed with why.
+        _ub = _om.get("unclassifiedBags", [])
+        _disc = [u for u in _ub if "DISCOUNT" in u["name"].upper()]
+        _rest = [u for u in _ub if "DISCOUNT" not in u["name"].upper()]
+        _off = next((g for g in groups if g["key"] == "OFF"), None)
+        if _off is not None and _rest:
+            _orig = next(r for r in _om["rows"] if r["key"] == "OFF")
+            _extra = [{"bag": u["name"], "category": "NOT IN THE BAG LIST YET", "tier": "full price",
+                       "units": u["units"], "revenue": u["revenue"]} for u in _rest]
+            groups[groups.index(_off)] = _orow(_off["label"], _orig["units"] + sum(u["units"] for u in _rest),
+                                               _orig["revenue"] + sum(u["revenue"] for u in _rest),
+                                               "OFF", False, _orig["bags"] + _extra)
+        if _disc:
+            _dk = sum(u["revenue"] for u in _disc)
+            _dn = round(sum(u["units"] for u in _disc))
+            groups.append(_orow("KES 300 till discount", 0, _dk, "UNC", None,
+                                [{"bag": "KES 300 discount on total amount", "bags": 0, "kes": _dk, "ppb": None,
+                                  "gapPct": None, "sub": f"given {_dn} times this month"}]))
+        _where = {r["key"]: r.get("where") for r in _om["rows"]}
+        for g in groups:
+            if g["key"] == "CAPP":
+                g["where"] = "Kenya (Corporate app)"
+            elif _where.get(g["key"]):
+                g["where"] = _where[g["key"]]
+            for pt in g.get("parts") or []:
+                pt["where"] = None              # the label says where
+        on_total = _orow("On offer", sum(r["units"] for r in _on), sum(r["revenue"] for r in _on), "ON", True)
+        off = next((g for g in groups if g["key"] == "OFF"), None)
+        price_mix["offerMix"] = {
+            "generated": _om["generated"],
+            "range":     _om["range"],
+            "on":        on_total,
+            "rows":      groups,
+            # corporate counted as the Sales card counts it (whole bags), so the two totals agree
+            "total":     {"label": "All bags", "bags": round(_all - _capp_bags) + corporate_bags,
+                          "kes": sum(g["kes"] for g in groups),
+                          "projBags": sum(g["projBags"] for g in groups),
+                          "projKes": sum(g["projKes"] for g in groups),
+                          "ppb": round(sum(g["kes"] for g in groups) / _all) if _all else None,
+                          "share": 100.0,
+                          "effectKes": sum(g["effectKes"] for g in groups),
+                          "effectPts": round(sum(g["effectKes"] for g in groups) / revenue_target * 100, 2)},
+            "offPpb":    off["ppb"] if off else None,
+        }
+
+# 3. Bare Minimum = monthly target ÷ perfect weeks in the month
+bare_minimum       = round(total_target / perfect_weeks) if perfect_weeks else 0
+# …unless someone set this week's minimum on the page (Actions panel, Supabase). It applies
+# to the current week only: earlier weeks keep the worked-out floor.
+# Spec: docs/current-performance.md › Acting on the page › 2.
+try:
+    from lib import actions as _actions
+    _bm_override = _actions.weekly_minimum_override()
+except Exception:                                   # noqa: BLE001 — no Supabase: the worked-out floor
+    _actions, _bm_override = None, None
+bare_minimum_value = _bm_override or bare_minimum
+
+
+def _floor_for(seg_start):
+    """The weekly floor for the week starting `seg_start`: the override for its week, else the worked-out one."""
+    if _bm_override and _actions and _actions.week_start(seg_start) == _actions.week_start():
+        return _bm_override
+    return bare_minimum
+
+# 3b. Bare Minimum Growth %
+bare_minimum_growth_pct = (bare_minimum / total_target) * 100 if total_target else 0
+
+# 4. Declined By
+declined_by = bare_minimum_value - weekly_sales_total if bare_minimum_value else 0
+
+
+# ── WEEKLY PERFORMANCE SNAPSHOT ───────────────────────────────
+# Record each Sun–Sat week's Sales / Weekly Sales / Declined By so the
+# dashboard can show Week 1 → the latest week. One entry per week; the
+# current week's row is refreshed each run until the week rolls over.
+WEEKLY_HISTORY_FILE = paths.data("weekly_history.json")
+
+def _week_start(d):                       # Sunday that starts d's week
+    return d - timedelta(days=(d.weekday() + 1) % 7)
+
+def odoo_weekly_breakdown():
+    """Current month's Weekly Performance, live from Odoo.
+
+    Cuts the month into Sun–Sat weeks (the opening partial week — e.g. Aug 1
+    alone — is Wk 1, the first full Sun–Sat is Wk 2, …, matching how weeks are
+    counted here) and asks Postgres for each week's bags. Cumulative bags drive
+    the % climb; each week's own bags drive Weekly Sales / Declined By.
+
+    Returns the weekly_history entries (current month only) or None if the DB
+    isn't reachable, in which case weekly_history.json is left as it was."""
+    try:
+        from lib import db, queries
+    except Exception:
+        return None
+    ok, _ = db.check_connection()
+    if not ok:
+        return None
+
+    # Anchored on the REPORTING month, not today — on the 1st those differ, and
+    # using today's rebuilt weekly_history.json as a single "Sep Wk 1" row,
+    # wiping August's whole weekly climb out of the August report.
+    today   = report_month.live_anchor()
+    m_start, m_end = report_month.live_month_window()
+    ws      = m_start - timedelta(days=(m_start.weekday() + 1) % 7)   # Sunday of the week holding the 1st
+
+    weeks = []                                            # (seg_start, label, till bags, corporate bags)
+    idx = 0
+    while ws <= m_end:
+        we        = ws + timedelta(days=6)                # Saturday
+        seg_start = max(ws, m_start)
+        seg_end   = min(we, m_end)
+        if seg_start <= seg_end:                          # this Sun–Sat week has in-month days
+            idx += 1
+            if seg_start <= today:                        # …and it has already started
+                win = {"start_date": seg_start.isoformat(), "end_date": seg_end.isoformat()}
+                df = db.run_query(queries.BAGS_SOLD_TOTAL,   # same total definition as monthly Sales
+                                  {**win, "excluded": queries.excluded_products()})
+                pos = int(round(float(df.iloc[0]["bags"]))) if df is not None and not df.empty else 0
+                # Corporate bags paid this week — the Sales card's corporate rule over the week's dates
+                cdf = db.run_query(queries.CORPORATE_BAGS, win)
+                corp = int(cdf.iloc[0]["bags"] or 0) if cdf is not None and not cdf.empty else 0
+                weeks.append([seg_start, "Wk " + str(idx), pos, corp])
+        ws += timedelta(days=7)
+    # Part-paid invoices round down per window, so the weeks' corporate can fall a bag short of the month's;
+    # the remainder goes on the latest week so the rows add up to the Sales card.
+    if weeks and corporate_bags:
+        weeks[-1][3] += corporate_bags - sum(w[3] for w in weeks)
+
+    entries, cum = [], 0
+    for seg_start, label, pos, corp in weeks:
+        bags = pos + corp
+        prev_cum = cum
+        cum += bags
+        entries.append({
+            "weekStart":    seg_start.isoformat(),
+            "label":        label,
+            "month":        today.strftime("%b"),
+            "salesPct":     round((cum / total_target * 100) if total_target else 0, 2),
+            "salesBags":    cum,
+            "prevSalesPct": round((prev_cum / total_target * 100) if total_target else 0, 2),
+            "prevSalesBags": prev_cum,
+            "weeklySales":  bags,
+            "posBags":      pos,
+            "corporateBags": corp,
+            "declinedBy":   bags - _floor_for(seg_start),
+        })
+    return entries or None
+
+
+def update_weekly_history():
+    """The live Odoo per-week breakdown for the current month (starts fresh at Wk 1 each month), saved to
+    weekly_history.json. Postgres down → the last saved file, untouched."""
+    live = odoo_weekly_breakdown()
+    if live is not None:
+        paths.write_json(WEEKLY_HISTORY_FILE, {"weeks": live}, indent=2)
+        return live
+    print("  WARNING: Odoo unreachable — weekly performance is the last saved weekly_history.json")
+    try:
+        with open(WEEKLY_HISTORY_FILE) as f:
+            return json.load(f).get("weeks", [])
+    except (ValueError, OSError):
+        return []
+
+weekly_history = update_weekly_history()
+
+
+# ── WHY DID WE MOVE? (waterfall) ──────────────────────────────
+# lib/why_moved.py builds it (shared with the New Products page,
+# which passes its product list); every bag here.
+def why_moved():
+    from lib import why_moved as _wm
+    return _wm.build()
+
+
+try:
+    why_moved_data = why_moved()
+except Exception as _e:                          # never let the waterfall break the page build
+    print(f"  WARNING: why-moved waterfall skipped: {_e}")
+    why_moved_data = None
+
+
+# Followers & reach cards (docs/current-performance.md › Followers & reach) — Odoo's Meta account sync.
+try:
+    from lib import odoo_marketing as _om
+    followers_data = _om.followers_daily()
+except Exception as _e:                          # noqa: BLE001
+    print(f"  WARNING: followers skipped: {_e}")
+    followers_data = []
+
+
+# Three beats per card (docs/current-performance.md › Three beats): headline + recommendation,
+# written from the figures above. Sales card = tills + corporate paid; projection = Forecasted.
+try:
+    from lib import beats as _beats
+    _sales_card = total_sales + corporate_bags
+    _proj_bags  = forecasted_projection_pct * total_target / 100
+    _done       = pace["done"] if pace else current_day
+    beats_data = {
+        "summary":     _beats.summary(proj_month, _sales_card, total_target, _proj_bags, _done, days_in_month),
+        "weekly":      _beats.weekly(weekly_history, report_month.live_anchor(), total_target, _sales_card,
+                                     bare_minimum_value),
+        "projections": _beats.projections(_proj_bags, total_target, forecasted_revenue_pct),
+        "price":       _beats.price(price_mix),
+    }
+except Exception as _e:                          # noqa: BLE001 — never let the beats break the page build
+    print(f"  WARNING: beats skipped: {_e}")
+    beats_data = None
+
+
+# ── FORMAT HELPERS ────────────────────────────────────────────
+
+def fmt_int(n):
+    return f"{n:,}"
+
+def fmt_pct(p):
+    return f"{p:.2f}%"
+
+def fmt_signed(n):
+    return f"+{n:,}" if n > 0 else f"{n:,}"
+
+def fmt_kes(n):
+    return f"KES {round(n):,}" if n is not None else ""
+
+def fmt_opt_pct(p):
+    return fmt_pct(p) if p is not None else ""
+
+
+# ── INJECT INTO HTML ──────────────────────────────────────────
+
+_price_mix_js = json.dumps(price_mix).replace("</", "<\\/")        # names can't close the <script>
+_why_moved_js  = json.dumps(why_moved_data).replace("</", "<\\/")
+inline_script = (
+    "<!-- PROJ_DATA_START -->\n"
+    "<script>\n"
+    "const PROJ = {\n"
+    f'  currentDay:               {current_day},\n'
+    f'  daysInMonth:              {days_in_month},\n'
+    f'  projMonth:                "{proj_month}",\n'
+    f'  velocityFactor:           "{velocity_factor:.2f}x",\n'
+    f'  pace:                     {json.dumps(pace)},\n'
+    f'  totalTarget:              "{fmt_int(total_target)}",\n'
+    f'  totalSales:               "{fmt_int(total_sales)}",\n'
+    f'  standardProjection:       "{fmt_pct(standard_projection_pct) if total_target else "No target"}",\n'
+    f'  forecastedProjection:     "{fmt_pct(forecasted_projection_pct) if total_target else "No target"}",\n'
+    f'  corporateBags:            "{fmt_int(corporate_bags)}",\n'
+    f'  corporateKes:             "{fmt_kes(corporate_kes) if corporate_kes else ""}",\n'
+    f'  corporateError:           {json.dumps(corporate_error)},\n'
+    f'  targetNote:               {json.dumps(target_note)},\n'
+    f'  standardRevenue:          "{fmt_kes(standard_revenue)}",\n'
+    f'  forecastedRevenue:        "{fmt_kes(forecasted_revenue)}",\n'
+    f'  revenueTarget:            "{fmt_kes(revenue_target) if revenue_target else ""}",\n'
+    f'  standardRevenuePct:       "{fmt_opt_pct(standard_revenue_pct)}",\n'
+    f'  forecastedRevenuePct:     "{fmt_opt_pct(forecasted_revenue_pct)}",\n'
+    f'  priceMix:                 {_price_mix_js},\n'
+    f'  bareMinimum:              "{fmt_int(bare_minimum_value) if bare_minimum_value else ""}",\n'
+    f'  bareMinimumAuto:          {bare_minimum or 0},\n'          # the worked-out floor (target ÷ perfect weeks)
+    f'  bareMinimumSet:           {_bm_override or "null"},\n'     # this week's override from the page, or null
+    f'  bareMinimumGrowthPct:     "{fmt_pct(bare_minimum_growth_pct)}",\n'
+    f'  declinedBy:               "{f"{weekly_sales_total - bare_minimum_value:+,}" if bare_minimum_value else ""}",\n'  # +over / -under
+    f'  weeklySalesTotal:         "{fmt_int(weekly_sales_total)}",\n'
+    f'  weeklyHistory:            {json.dumps(weekly_history)},\n'
+    f'  whyMoved:                 {_why_moved_js},\n'
+    f'  followers:                {json.dumps(followers_data)},\n'
+    f'  beats:                    {json.dumps(beats_data)}\n'
+    "};\n"
+    "</script>\n"
+    "<!-- PROJ_DATA_END -->"
+)
+
+proj_html_path  = paths.html("forward_projections.html")
+combined_path   = paths.html("current_performance.html")
+
+def _inject(path):
+    with open(path, "r", encoding="utf-8") as f:
+        content = f.read()
+    content = re.sub(
+        r"<!-- PROJ_DATA_START -->.*?<!-- PROJ_DATA_END -->",
+        lambda _m: inline_script,     # a function, so backslashes in the JSON (–) stay literal
+        content,
+        flags=re.DOTALL
+    )
+    paths.write_atomic(path, content)
+
+_inject(proj_html_path)   # keep standalone file up to date
+_inject(combined_path)    # inject into the combined dashboard
+
+# Refresh PERF data so both blocks are up to date before the browser opens.
+# Skip when launched from main.py — it already runs current_performance.py
+# right before this, so re-running here just wastes Google Sheets read quota.
+if not os.environ.get("DENRI_LAUNCHER"):
+    subprocess.run([sys.executable, paths.generator("current_performance.py")], check=True)
+
+if not os.environ.get("DENRI_LAUNCHER"):
+    webbrowser.open_new_tab(pathlib.Path(combined_path).as_uri())
+
+print("forward_projections data injected; dashboard updated.")
+print(f"  Data through          : {yesterday.strftime('%d %b %Y')}  (day {current_day} of {days_in_month})")
+print(f"  Velocity factor       : {velocity_factor:.2f}x")
+print(f"  Total Target (bags)   : {fmt_int(total_target)}")
+print(f"  Total Sales  ({'Odoo' if sales_is_live else 'sheet'})  : {fmt_int(total_sales)}")
+print(f"  Standard Proj.        : {fmt_pct(standard_projection_pct)}")
+print(f"  Forecasted Proj.      : {fmt_pct(forecasted_projection_pct)}  (incl. {fmt_int(corporate_bags)} corporate)")
+print(f"  Standard revenue      : {fmt_kes(standard_revenue) or '(no live month value)'}  {fmt_opt_pct(standard_revenue_pct)}")
+print(f"  Forecasted revenue    : {fmt_kes(forecasted_revenue) or '(no live month value)'}  {fmt_opt_pct(forecasted_revenue_pct)}  (incl. {fmt_kes(corporate_kes)} corporate)")
+print(f"  Revenue target        : {fmt_kes(revenue_target) if revenue_target else '(none)'}")
+if price_mix:
+    print(f"  Price per bag         : {fmt_kes(price_mix['actualPpb'])} actual vs {fmt_kes(price_mix['targetPpb'])} target ({price_mix['gapPct']:+.1f}%)")
+print(f"  Perfect weeks / month : {perfect_weeks}")
+print(f"  Bare Minimum          : {fmt_int(bare_minimum_value)}  " +
+      (f"(set on the page for this week; worked out {fmt_int(bare_minimum)})" if _bm_override
+       else f"(= {fmt_int(total_target)} / {perfect_weeks})"))
+print(f"  Bare Min Growth %     : {fmt_pct(bare_minimum_growth_pct)}")
+print(f"  Weekly Sales (col X)  : {fmt_int(weekly_sales_total)}")
+print(f"  Declined By           : {f'{weekly_sales_total - bare_minimum_value:+,}' if bare_minimum_value else '(bare minimum not set)'}")

@@ -1,0 +1,12 @@
+.streamlit/secrets.toml
+.env
+*.pem
+*.key
+service_account*.json
+__pycache__/
+*.pyc
+.odoo_cache/
+.snapshots/
+.rebuild_times.json
+data/wr_period.json
+*.tmp

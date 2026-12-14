@@ -1,0 +1,123 @@
+{
+  "_about": "The ONE page list for the dashboard. streamlit_app.py builds its menu from it and shell.html (local fallback) builds its nav from it. Add / rename / reorder pages HERE only. Spec: docs/README.md › Where changes go.",
+  "views": {
+    "weekly": {
+      "title": "Denri · Weekly Dashboard",
+      "subtitle": "Weekly Dashboard",
+      "pages": [
+        "Weekly Report",
+        "Current Performance",
+        "Product Performance",
+        "New Products",
+        "Timed Offers",
+        "Self-made vs Running Combos",
+        "Bags On vs Off Offer"
+      ]
+    }
+  },
+  "pages": [
+    {
+      "order": 1,
+      "section": "Performance",
+      "label": "Weekly Report",
+      "html": "weekly_report.html",
+      "title": "Weekly Report",
+      "scripts": [
+        "weekly_sales.py",
+        "monthly_sales.py",
+        "current_performance.py",
+        "forward_projections.py",
+        "new_products.py",
+        "product_performance.py",
+        "weekly_report.py"
+      ],
+      "icon": "slideshow",
+      "purpose": "The weekly marketing report as slides: headline, graph, insight and recommendation; print to PDF to hand in",
+      "short": "Weekly Report"
+    },
+    {
+      "order": 2,
+      "section": "Performance",
+      "label": "Current Performance",
+      "html": "current_performance.html",
+      "title": "Current Performance",
+      "scripts": [
+        "weekly_sales.py",
+        "monthly_sales.py",
+        "current_performance.py",
+        "self_made_combos.py",
+        "bags_on_offer.py",
+        "forward_projections.py"
+      ],
+      "icon": "monitoring",
+      "purpose": "Month-to-date sales vs target — live from Odoo POS & Sheets",
+      "short": "Performance"
+    },
+    {
+      "order": 3,
+      "section": "Products",
+      "label": "Product Performance",
+      "html": "product_performance.html",
+      "title": "Product Performance",
+      "scripts": [
+        "product_performance.py"
+      ],
+      "icon": "leaderboard",
+      "purpose": "Top bags, categories and colours by share — and the Bag of the Week with why it moved",
+      "short": "Product Perf"
+    },
+    {
+      "order": 4,
+      "section": "Products",
+      "label": "New Products",
+      "html": "new_products.html",
+      "title": "New Products Analytics",
+      "scripts": [
+        "new_products.py"
+      ],
+      "icon": "inventory_2",
+      "purpose": "How this month’s new bags are selling",
+      "short": "New Products"
+    },
+    {
+      "order": 5,
+      "section": "Products",
+      "label": "Timed Offers",
+      "html": "timed_offers.html",
+      "title": "Timed Offers Analytics",
+      "scripts": [
+        "timed_offers.py"
+      ],
+      "icon": "schedule",
+      "purpose": "Live timed-offer campaigns and the sales lift they drive",
+      "short": "Timed Offers"
+    },
+    {
+      "order": 6,
+      "section": "Products",
+      "label": "Self-made vs Running Combos",
+      "html": "self_made_combos.html",
+      "title": "Self made combos vs running combos",
+      "scripts": [
+        "self_made_combos.py"
+      ],
+      "icon": "shopping_bag",
+      "purpose": "Running vs self-made combos, per market",
+      "short": "Combos"
+    },
+    {
+      "order": 7,
+      "section": "Products",
+      "label": "Bags On vs Off Offer",
+      "html": "bags_on_offer.html",
+      "title": "Bags on offer vs not on offer",
+      "scripts": [
+        "self_made_combos.py",
+        "bags_on_offer.py"
+      ],
+      "icon": "loyalty",
+      "purpose": "Offer vs non-offer bag revenue, and shops vs their Odoo target",
+      "short": "Bags on Offer"
+    }
+  ]
+}
